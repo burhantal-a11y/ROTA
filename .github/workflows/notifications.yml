@@ -21,7 +21,10 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
           cat > rota-test.cjs <<'JS'
-          const admin = require('firebase-admin');
+          const { initializeApp, cert } = require('firebase-admin/app');
+          const { getFirestore } = require('firebase-admin/firestore');
+          const { getMessaging } = require('firebase-admin/messaging');
+          const { createPrivateKey } = require('node:crypto');
           let stage = 'secret';
           const fail = (code) => { console.error('ROTA failure: ' + stage + ' / ' + code); process.exitCode = 1; };
           (async () => {
@@ -32,22 +35,27 @@ jobs:
             if (key.project_id !== 'rota-c4024') return fail('WRONG_PROJECT');
             if (!key.private_key || !key.client_email) return fail('INCOMPLETE_KEY');
             console.log('Secret structure OK');
-            stage = 'credential';
-            const credential = admin.credential.cert(key);
-            admin.initializeApp({credential, projectId: 'rota-c4024'});
+            stage = 'private-key-parse';
+            createPrivateKey(key.private_key);
+            console.log('Private key format OK');
+            stage = 'credential-create';
+            const credential = cert({projectId: key.project_id, clientEmail: key.client_email, privateKey: key.private_key});
+            stage = 'app-init';
+            const app = initializeApp({credential, projectId: 'rota-c4024'});
+            stage = 'oauth-token';
             await credential.getAccessToken();
             console.log('Firebase authentication OK');
             stage = 'firestore';
-            const snap = await admin.firestore().doc('users/PnVmnb6hJuZJGRNoeeUoYeyYKLa2/push/device').get();
+            const snap = await getFirestore(app).doc('users/PnVmnb6hJuZJGRNoeeUoYeyYKLa2/push/device').get();
             if (!snap.exists) return fail('DEVICE_NOT_FOUND');
             const device = snap.data();
             if (!device.enabled || typeof device.token !== 'string' || !device.token) return fail('DEVICE_DISABLED_OR_NO_TOKEN');
             console.log('Device registration OK');
             stage = 'messaging';
-            await admin.messaging().send({token: device.token, data: {title:'ROTA',body:'Gerçek bildirim testi başarılı!'}});
+            await getMessaging(app).send({token: device.token, data: {title:'ROTA',body:'Gerçek bildirim testi başarılı!'}});
             console.log('FCM accepted message');
           })().catch(e => {
-            const code = String(e?.code ?? 'UNKNOWN');
+            const code = String(e?.code ?? e?.name ?? 'UNKNOWN');
             fail(/^[a-zA-Z0-9_\/-]{1,100}$/.test(code) ? code : 'UNKNOWN');
           });
           JS
