@@ -1,0 +1,27 @@
+name: ROTA bildirim testi
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install firebase-admin
+      - name: Send test
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          node <<'JS'
+          const admin=require('firebase-admin');
+          admin.initializeApp({credential:admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT))});
+          (async()=>{
+            const snap=await admin.firestore().doc('users/PnVmnb6hJuZJGRNoeeUoYeyYKLa2/push/device').get();
+            if(!snap.exists||!snap.data().enabled||!snap.data().token)throw Error('Telefon kaydı bulunamadı');
+            await admin.messaging().send({token:snap.data().token,data:{title:'ROTA',body:'Gerçek bildirim testi başarılı!'}});
+            console.log('FCM accepted message');
+          })().catch(e=>{console.error(e.message);process.exit(1)});
+          JS
