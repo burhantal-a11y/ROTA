@@ -1,6 +1,11 @@
 name: ROTA bildirim testi
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "3,13,23,33,43,53 * * * *"
+concurrency:
+  group: rota-notifications
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -19,6 +24,7 @@ jobs:
       - name: Send test
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           cat > rota-test.cjs <<'JS'
           const { initializeApp, cert } = require('firebase-admin/app');
@@ -52,7 +58,22 @@ jobs:
             if (!device.enabled || typeof device.token !== 'string' || !device.token) return fail('DEVICE_DISABLED_OR_NO_TOKEN');
             console.log('Device registration OK');
             stage = 'messaging';
-            await getMessaging(app).send({token: device.token, data: {title:'ROTA',body:'Gerçek bildirim testi başarılı!'}});
+            if(process.env.EVENT_NAME==='workflow_dispatch') {
+              await getMessaging(app).send({token: device.token, data: {title:'ROTA',body:'Gerçek bildirim testi başarılı!'}});
+            } else {
+              const db=getFirestore(app), base='users/PnVmnb6hJuZJGRNoeeUoYeyYKLa2/push/';
+              const schedule=(await db.doc(base+'schedule').get()).data();
+              if(!schedule){console.log('No schedule');return;}
+              const now=Date.now(), m=(Math.floor(now/60000)+180)%1440;
+              const mins=s=>{const a=String(s||'').split(':').map(Number);return a.length===2?a[0]*60+a[1]:NaN;};
+              const a=mins(schedule.quietStart),b=mins(schedule.quietEnd);
+              if((a!==b&&(a<b?m>=a&&m<b:m>=a||m<b))||Date.parse(schedule.muteUntil)>now)return;
+              const due=(schedule.items||[]).filter(x=>x.at<=now&&x.at>now-45*60000);
+              const ref=db.doc(base+'sent'), sent=(await ref.get()).data()||{}, ids=sent.ids||{};
+              for(const [id,at] of Object.entries(ids))if(at<now-8*86400000)delete ids[id];
+              for(const x of due){if(ids[x.id])continue;await getMessaging(app).send({token:device.token,data:{title:String(x.title),body:String(x.body)}});ids[x.id]=now;await ref.set({ids});}
+              console.log('Scheduled check complete');
+            }
             console.log('FCM accepted message');
           })().catch(e => {
             const code = String(e?.code ?? e?.name ?? 'UNKNOWN');
