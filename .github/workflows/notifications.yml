@@ -11,11 +11,16 @@ jobs:
         with:
           node-version: '22'
       - run: npm install firebase-admin
+      - name: Check secret
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          node -e 'const s=process.env.FIREBASE_SERVICE_ACCOUNT; if(!s){console.log("SECRET_MISSING");process.exit(1)};let k;try{k=JSON.parse(s)}catch{console.log("INVALID_JSON");process.exit(1)};if(k.project_id!=="rota-c4024"||!k.private_key||!k.client_email){console.log("WRONG_OR_INCOMPLETE_KEY");process.exit(1)};console.log("SECRET_OK")'
       - name: Send test
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
-          node <<'JS'
+          cat > rota-test.cjs <<'JS'
           const admin = require('firebase-admin');
           let stage = 'secret';
           const fail = (code) => { console.error('ROTA failure: ' + stage + ' / ' + code); process.exitCode = 1; };
@@ -46,3 +51,4 @@ jobs:
             fail(/^[a-zA-Z0-9_\/-]{1,100}$/.test(code) ? code : 'UNKNOWN');
           });
           JS
+          node rota-test.cjs
