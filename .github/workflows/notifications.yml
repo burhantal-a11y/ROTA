@@ -7,7 +7,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
       - run: npm install firebase-admin
@@ -16,12 +16,33 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
           node <<'JS'
-          const admin=require('firebase-admin');
-          admin.initializeApp({credential:admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT))});
-          (async()=>{
-            const snap=await admin.firestore().doc('users/PnVmnb6hJuZJGRNoeeUoYeyYKLa2/push/device').get();
-            if(!snap.exists||!snap.data().enabled||!snap.data().token)throw Error('Telefon kaydı bulunamadı');
-            await admin.messaging().send({token:snap.data().token,data:{title:'ROTA',body:'Gerçek bildirim testi başarılı!'}});
+          const admin = require('firebase-admin');
+          let stage = 'secret';
+          const fail = (code) => { console.error('ROTA failure: ' + stage + ' / ' + code); process.exitCode = 1; };
+          (async () => {
+            const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
+            if (!raw || !raw.trim()) return fail('SECRET_MISSING');
+            let key;
+            try { key = JSON.parse(raw); } catch { return fail('INVALID_JSON'); }
+            if (key.project_id !== 'rota-c4024') return fail('WRONG_PROJECT');
+            if (!key.private_key || !key.client_email) return fail('INCOMPLETE_KEY');
+            console.log('Secret structure OK');
+            stage = 'credential';
+            const credential = admin.credential.cert(key);
+            admin.initializeApp({credential, projectId: 'rota-c4024'});
+            await credential.getAccessToken();
+            console.log('Firebase authentication OK');
+            stage = 'firestore';
+            const snap = await admin.firestore().doc('users/PnVmnb6hJuZJGRNoeeUoYeyYKLa2/push/device').get();
+            if (!snap.exists) return fail('DEVICE_NOT_FOUND');
+            const device = snap.data();
+            if (!device.enabled || typeof device.token !== 'string' || !device.token) return fail('DEVICE_DISABLED_OR_NO_TOKEN');
+            console.log('Device registration OK');
+            stage = 'messaging';
+            await admin.messaging().send({token: device.token, data: {title:'ROTA',body:'Gerçek bildirim testi başarılı!'}});
             console.log('FCM accepted message');
-          })().catch(e=>{console.error(e.message);process.exit(1)});
+          })().catch(e => {
+            const code = String(e?.code ?? 'UNKNOWN');
+            fail(/^[a-zA-Z0-9_\/-]{1,100}$/.test(code) ? code : 'UNKNOWN');
+          });
           JS
