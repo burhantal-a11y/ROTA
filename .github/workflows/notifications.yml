@@ -1,83 +1,251 @@
-name: ROTA bildirim testi
+
+name: ROTA Bildirim Sistemi
+
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "2-57/5 * * * *"
+    inputs:
+      test_mode:
+        description: "Sadece test bildirimi gönder"
+        type: boolean
+        required: false
+        default: false
+
 concurrency:
   group: rota-notifications
   cancel-in-progress: false
+
 permissions:
   contents: read
+
 jobs:
-  test:
+  notifications:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/setup-node@v5
         with:
           node-version: '22'
+
       - run: npm install firebase-admin
-      - name: Check secret
+
+      - name: ROTA notification check
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          TEST_MODE: ${{ inputs.test_mode }}
         run: |
-          node -e 'const s=process.env.FIREBASE_SERVICE_ACCOUNT; if(!s){console.log("SECRET_MISSING");process.exit(1)};let k;try{k=JSON.parse(s)}catch{console.log("INVALID_JSON");process.exit(1)};if(k.project_id!=="rota-c4024"||!k.private_key||!k.client_email){console.log("WRONG_OR_INCOMPLETE_KEY");process.exit(1)};console.log("SECRET_OK")'
-      - name: Send test
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          cat > rota-test.cjs <<'JS'
+          cat > rota-notifications.cjs <<'JS'
           const { initializeApp, cert } = require('firebase-admin/app');
           const { getFirestore } = require('firebase-admin/firestore');
           const { getMessaging } = require('firebase-admin/messaging');
           const { createPrivateKey } = require('node:crypto');
+
           let stage = 'secret';
-          const fail = (code) => { console.error('ROTA failure: ' + stage + ' / ' + code); process.exitCode = 1; };
+
           (async () => {
             const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
-            if (!raw || !raw.trim()) return fail('SECRET_MISSING');
-            let key;
-            try { key = JSON.parse(raw); } catch { return fail('INVALID_JSON'); }
-            if (key.project_id !== 'rota-c4024') return fail('WRONG_PROJECT');
-            if (!key.private_key || !key.client_email) return fail('INCOMPLETE_KEY');
-            console.log('Secret structure OK');
-            stage = 'private-key-parse';
-            createPrivateKey(key.private_key);
-            console.log('Private key format OK');
-            stage = 'credential-create';
-            const credential = cert({projectId: key.project_id, clientEmail: key.client_email, privateKey: key.private_key});
-            stage = 'app-init';
-            const app = initializeApp({credential, projectId: 'rota-c4024'});
-            stage = 'oauth-token';
-            await credential.getAccessToken();
-            console.log('Firebase authentication OK');
-            stage = 'firestore';
-            const snap = await getFirestore(app).doc('users/PnVmnb6hJuZJGRNoeeUoYeyYKLa2/push/device').get();
-            if (!snap.exists) return fail('DEVICE_NOT_FOUND');
-            const device = snap.data();
-            if (!device.enabled || typeof device.token !== 'string' || !device.token) return fail('DEVICE_DISABLED_OR_NO_TOKEN');
-            console.log('Device registration OK');
-            stage = 'messaging';
-            if(process.env.EVENT_NAME==='workflow_dispatch') {
-              await getMessaging(app).send({token: device.token, data: {title:'ROTA',body:'Gerçek bildirim testi başarılı!'}});
-            } else {
-              const db=getFirestore(app), base='users/PnVmnb6hJuZJGRNoeeUoYeyYKLa2/push/';
-              const schedule=(await db.doc(base+'schedule').get()).data();
-              if(!schedule){console.log('No schedule');return;}
-              const now=Date.now(), m=(Math.floor(now/60000)+180)%1440;
-              const mins=s=>{const a=String(s||'').split(':').map(Number);return a.length===2?a[0]*60+a[1]:NaN;};
-              const a=mins(schedule.quietStart),b=mins(schedule.quietEnd);
-              if((a!==b&&(a<b?m>=a&&m<b:m>=a||m<b))||Date.parse(schedule.muteUntil)>now)return;
-              const due=(schedule.items||[]).filter(x=>x.at<=now&&x.at>now-45*60000);
-              const ref=db.doc(base+'sent'), sent=(await ref.get()).data()||{}, ids=sent.ids||{};
-              for(const [id,at] of Object.entries(ids))if(at<now-8*86400000)delete ids[id];
-              for(const x of due){if(ids[x.id])continue;await getMessaging(app).send({token:device.token,data:{title:String(x.title),body:String(x.body)}});ids[x.id]=now;await ref.set({ids});}
-              console.log('Scheduled check complete');
+
+            if (!raw || !raw.trim()) {
+              throw new Error('SECRET_MISSING');
             }
-            console.log('FCM accepted message');
-          })().catch(e => {
-            const code = String(e?.code ?? e?.name ?? 'UNKNOWN');
-            fail(/^[a-zA-Z0-9_\/-]{1,100}$/.test(code) ? code : 'UNKNOWN');
+
+            const key = JSON.parse(raw);
+
+            if (
+              key.project_id !== 'rota-c4024' ||
+              !key.private_key ||
+              !key.client_email
+            ) {
+              throw new Error('INVALID_SERVICE_ACCOUNT');
+            }
+
+            stage = 'private-key';
+            createPrivateKey(key.private_key);
+
+            stage = 'authentication';
+
+            const credential = cert({
+              projectId: key.project_id,
+              clientEmail: key.client_email,
+              privateKey: key.private_key
+            });
+
+            const app = initializeApp({
+              credential,
+              projectId: 'rota-c4024'
+            });
+
+            await credential.getAccessToken();
+
+            const db = getFirestore(app);
+            const messaging = getMessaging(app);
+
+            const base =
+              'users/PnVmnb6hJuZJGRNoeeUoYeyYKLa2/push/';
+
+            stage = 'device';
+
+            const deviceSnap = await db.doc(base + 'device').get();
+
+            if (!deviceSnap.exists) {
+              console.log('Device not registered');
+              return;
+            }
+
+            const device = deviceSnap.data();
+
+            if (
+              !device.enabled ||
+              typeof device.token !== 'string' ||
+              !device.token
+            ) {
+              console.log('Notifications disabled');
+              return;
+            }
+
+            if (process.env.TEST_MODE === 'true') {
+              stage = 'manual-test';
+
+              await messaging.send({
+                token: device.token,
+                data: {
+                  title: 'ROTA',
+                  body: 'Gerçek bildirim testi başarılı!'
+                }
+              });
+
+              console.log('Manual test sent');
+              return;
+            }
+
+            stage = 'schedule';
+
+            const scheduleSnap =
+              await db.doc(base + 'schedule').get();
+
+            if (!scheduleSnap.exists) {
+              console.log('No schedule');
+              return;
+            }
+
+            const schedule = scheduleSnap.data();
+            const now = Date.now();
+
+            const parts = new Intl.DateTimeFormat('en-GB', {
+              timeZone: 'Europe/Istanbul',
+              hour: '2-digit',
+              minute: '2-digit',
+              hourCycle: 'h23'
+            }).formatToParts(new Date(now));
+
+            const hour = Number(
+              parts.find(p => p.type === 'hour').value
+            );
+
+            const minute = Number(
+              parts.find(p => p.type === 'minute').value
+            );
+
+            const currentMinute = hour * 60 + minute;
+
+            const mins = value => {
+              if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(value || ''))) {
+                return NaN;
+              }
+
+              const [h, m] = value.split(':').map(Number);
+              return h * 60 + m;
+            };
+
+            const a = mins(schedule.quietStart);
+            const b = mins(schedule.quietEnd);
+
+            const quiet =
+              Number.isFinite(a) &&
+              Number.isFinite(b) &&
+              a !== b &&
+              (
+                a < b
+                  ? currentMinute >= a && currentMinute < b
+                  : currentMinute >= a || currentMinute < b
+              );
+
+            const muteUntil =
+              typeof schedule.muteUntil === 'number'
+                ? schedule.muteUntil
+                : Date.parse(schedule.muteUntil);
+
+            if (quiet || muteUntil > now) {
+              console.log('Quiet hours or temporary mute');
+              return;
+            }
+
+            const items = Array.isArray(schedule.items)
+              ? schedule.items
+              : [];
+
+            const due = items.filter(x =>
+              x &&
+              typeof x.id === 'string' &&
+              x.id.length > 0 &&
+              Number.isFinite(x.at) &&
+              x.at <= now &&
+              x.at > now - 45 * 60000
+            ).sort((a, b) => a.at - b.at);
+
+            const ref = db.doc(base + 'sent');
+            const sentSnap = await ref.get();
+            const sent = sentSnap.data() || {};
+
+            const ids = Object.assign(
+              Object.create(null),
+              sent.ids || {}
+            );
+
+            for (const [id, at] of Object.entries(ids)) {
+              if (at < now - 8 * 86400000) {
+                delete ids[id];
+              }
+            }
+
+            let count = 0;
+
+            stage = 'scheduled-messaging';
+
+            for (const x of due) {
+              if (Object.hasOwn(ids, x.id)) {
+                continue;
+              }
+
+              await messaging.send({
+                token: device.token,
+                data: {
+                  title: String(x.title || 'ROTA'),
+                  body: String(x.body || 'Aktivite hatırlatması')
+                }
+              });
+
+              ids[x.id] = Date.now();
+
+              await ref.set({ ids });
+
+              count++;
+            }
+
+            console.log('Due reminders: ' + due.length);
+            console.log('Notifications sent: ' + count);
+            console.log('Scheduled check complete');
+
+          })().catch(error => {
+            const code = String(
+              error?.code ?? error?.name ?? 'UNKNOWN'
+            );
+
+            console.error(
+              'ROTA failure: ' + stage + ' / ' + code
+            );
+
+            process.exitCode = 1;
           });
           JS
-          node rota-test.cjs
+
+          node rota-notifications.cjs
